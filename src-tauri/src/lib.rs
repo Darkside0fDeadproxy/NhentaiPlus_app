@@ -224,7 +224,6 @@ async fn api_tags_search(State(st): State<AppState>, Query(q): Query<HashMap<Str
             } else {
                 Vec::new()
             };
-                .and_then(|v| v.as_array()).cloned().unwrap_or_default();
             remote_rows = arr.iter().take(12).map(|t| TagRow {
                 id: as_i64(t.get("id")),
                 tag_type: {
