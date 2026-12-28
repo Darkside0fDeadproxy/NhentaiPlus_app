@@ -73,17 +73,17 @@ fn get_ext(url: &str) -> String {
 fn build_candidate_urls(page: &Value) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut list = Vec::new();
-    let mut push = |u: String| {
+    let push_unique = |list: &mut Vec<String>, seen: &mut HashSet<String>, u: String| {
         if !u.is_empty() && seen.insert(u.clone()) {
             list.push(u);
         }
     };
     if let Some(arr) = page.get("alt_urls").and_then(|v| v.as_array()) {
         for v in arr {
-            push(as_str(Some(v)));
+            push_unique(&mut list, &mut seen, as_str(Some(v)));
         }
     } else {
-        push(as_str(page.get("url")));
+        push_unique(&mut list, &mut seen, as_str(page.get("url")));
     }
     let bases = list.clone();
     for base in bases {
@@ -93,7 +93,7 @@ fn build_candidate_urls(page: &Value) -> Vec<String> {
                 for h in ["i1.nhentai.net", "i2.nhentai.net", "i3.nhentai.net", "i4.nhentai.net"] {
                     let mut alt = u.clone();
                     let _ = alt.set_host(Some(h));
-                    push(alt.to_string());
+                    push_unique(&mut list, &mut seen, alt.to_string());
                 }
             }
         }
@@ -221,7 +221,8 @@ pub async fn save_gallery_cbz(
         })
         .await;
 
-    if let Some(e) = first_err.lock().unwrap().take() {
+    let err_msg = first_err.lock().unwrap().take();
+    if let Some(e) = err_msg {
         let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
         return Err(e);
     }
