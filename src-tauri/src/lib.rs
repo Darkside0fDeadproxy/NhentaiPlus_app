@@ -114,19 +114,41 @@ async fn api_galleries(State(st): State<AppState>, Query(q): Query<HashMap<Strin
     let page = q.get("page").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1).max(1);
     let raw_q = q.get("q").or_else(|| q.get("query")).map(|s| s.trim().to_string()).unwrap_or_default();
     let lang = q.get("lang").or_else(|| q.get("language")).map(|s| s.trim().to_string()).unwrap_or_default();
-    let sort = q.get("sort").map(|s| s.trim().to_string()).unwrap_or_else(|| "date".into());
+    let raw_sort = q.get("sort").map(|s| s.trim().to_string()).unwrap_or_else(|| "date".into());
+    let sort = if raw_sort == "newest" { "date".to_string() } else { raw_sort };
+    let tag_id = q.get("tag_id").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
 
-    let mut query_parts = Vec::new();
-    if !raw_q.is_empty() { query_parts.push(raw_q); }
-    if !lang.is_empty() && lang != "all" { query_parts.push(format!("language:{lang}")); }
+    let mut final_query = raw_q.clone();
+    if !lang.is_empty() && lang != "all" && !final_query.to_ascii_lowercase().contains("language:") {
+        final_query = if final_query.is_empty() {
+            format!("language:{lang}")
+        } else {
+            format!("{final_query} language:{lang}")
+        };
+    }
 
-    let endpoint = if !query_parts.is_empty() {
-        let qs = nhentai::urlencoding_seg(&query_parts.join(" "));
-        let sq = nhentai::urlencoding_seg(&sort);
-        format!("/api/v2/search?query={qs}&sort={sq}&page={page}")
-    } else if sort.starts_with("popular") {
-        let sq = nhentai::urlencoding_seg(&sort);
-        format!("/api/v2/search?query=*&sort={sq}&page={page}")
+    let endpoint = if tag_id > 0 && raw_q.is_empty() && (lang.is_empty() || lang == "all") {
+        let mut ep = format!("/api/v2/galleries/tagged?tag_id={tag_id}&page={page}");
+        if sort != "date" {
+            ep.push_str(&format!("&sort={}", nhentai::urlencoding_seg(&sort)));
+        }
+        ep
+    } else if !final_query.is_empty() || tag_id > 0 {
+        if tag_id > 0 && raw_q.is_empty() {
+            if let Some(t) = st.db.resolve_tag_ids(&[tag_id]).into_iter().next() {
+                final_query = format!("{}:\"{}\" {}", t.tag_type, t.name, final_query).trim().to_string();
+            }
+        }
+        let q_str = if final_query.is_empty() { "*" } else { &final_query };
+        format!(
+            "/api/v2/search?query={}&sort={}&page={page}",
+            nhentai::urlencoding_seg(q_str),
+            nhentai::urlencoding_seg(&sort)
+        )
+    } else if sort == "popular" {
+        format!("/api/v2/galleries/popular?page={page}")
+    } else if sort.starts_with("popular-") {
+        format!("/api/v2/search?query=*&sort={}&page={page}", nhentai::urlencoding_seg(&sort))
     } else {
         format!("/api/v2/galleries?page={page}")
     };
@@ -168,48 +190,117 @@ async fn api_gallery_random(State(st): State<AppState>) -> Response {
 }
 
 async fn api_tags_search(State(st): State<AppState>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let term = q.get("q").or_else(|| q.get("query")).map(|s| s.trim().to_string()).unwrap_or_default();
-    let tag_type = q.get("type").map(|s| s.trim().to_string()).unwrap_or_default();
+    let raw = q.get("q").or_else(|| q.get("query")).map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    if raw.is_empty() {
+        return Json(json!({ "tags": [] })).into_response();
+    }
+
+    let mut type_filter = q.get("type").map(|s| s.trim().to_string()).unwrap_or_default();
+    let mut term = raw.replace('"', "");
+    for prefix in ["tag:", "artist:", "parody:", "character:", "group:", "language:", "category:"] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            type_filter = prefix.trim_end_matches(':').to_string();
+            term = rest.replace('"', "").trim().to_string();
+            break;
+        }
+    }
     if term.is_empty() {
         return Json(json!({ "tags": [] })).into_response();
     }
-    let mut ep = format!("/api/v2/tags/search?query={}", nhentai::urlencoding_seg(&term));
-    if !tag_type.is_empty() { ep.push_str(&format!("&type={}", nhentai::urlencoding_seg(&tag_type))); }
-    match nhentai::nh_fetch(&st.client, &st.db, reqwest::Method::GET, &ep, None).await {
-        Ok(data) => {
-            let arr = data.get("result").or_else(|| data.get("tags")).and_then(|v| v.as_array()).cloned().unwrap_or_default();
-            let rows: Vec<TagRow> = arr.iter().map(|t| TagRow {
+
+    let local_rows = st.db.search_cached_tags(&term, &type_filter);
+    let mut remote_rows: Vec<TagRow> = Vec::new();
+    if term.len() >= 2 {
+        let body = if type_filter.is_empty() {
+            json!({ "query": term })
+        } else {
+            json!({ "query": term, "type": type_filter })
+        };
+        if let Ok(data) = nhentai::nh_fetch(&st.client, &st.db, reqwest::Method::POST, "/api/v2/tags/search", Some(body)).await {
+            let arr = if let Some(a) = data.get("result").and_then(|v| v.as_array()) {
+                a.clone()
+            } else if let Some(a) = data.as_array() {
+                a.clone()
+            } else {
+                Vec::new()
+            };
+                .and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            remote_rows = arr.iter().take(12).map(|t| TagRow {
                 id: as_i64(t.get("id")),
-                tag_type: { let ty = as_str(t.get("type")); if ty.is_empty() { "tag".into() } else { ty } },
+                tag_type: {
+                    let ty = as_str(t.get("type"));
+                    if !ty.is_empty() { ty } else if !type_filter.is_empty() { type_filter.clone() } else { "tag".into() }
+                },
                 name: as_str(t.get("name")),
                 slug: as_str(t.get("slug")),
                 count: as_i64(t.get("count")),
             }).collect();
-            st.db.save_tags(&rows);
-            Json(json!({ "tags": rows })).into_response()
+            st.db.save_tags(&remote_rows);
         }
-        Err(_) => Json(json!({ "tags": st.db.search_cached_tags(&term, &tag_type) })).into_response(),
     }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::new();
+    for t in remote_rows.into_iter().chain(local_rows.into_iter()) {
+        if !t.name.is_empty() && seen.insert(format!("{}:{}", t.tag_type, t.name)) {
+            merged.push(t);
+            if merged.len() >= 12 { break; }
+        }
+    }
+    Json(json!({ "tags": merged })).into_response()
 }
 
-async fn api_gallery_detail(State(st): State<AppState>, AxumPath(id): AxumPath<i64>) -> Response {
-    match nhentai::get_gallery_detail(&st.client, &st.db, &st.cdn, id, true).await {
+async fn api_gallery_detail(
+    State(st): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let use_cache = q.get("refresh").map(|s| s.as_str()) != Some("true");
+    match nhentai::get_gallery_detail(&st.client, &st.db, &st.cdn, id, use_cache).await {
         Ok(detail) => {
             let fav = st.db.get_favorite(id);
-            let list = st.db.list_followed().map(|(l, _)| l).unwrap_or_default();
-            let followed_ids: Vec<i64> = list.iter().map(|a| a.tag_id).collect();
-            let followed_names: Vec<String> = list.iter().map(|a| a.tag_name.to_lowercase()).collect();
+            let followed_set: std::collections::HashSet<String> = st
+                .db
+                .list_followed()
+                .map(|(l, _)| l.into_iter().map(|a| a.tag_name.to_lowercase()).collect())
+                .unwrap_or_default();
+
+            let creators: Vec<Value> = detail
+                .get("tags")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|t| {
+                            let ty = as_str(t.get("type"));
+                            ty == "artist" || ty == "group"
+                        })
+                        .map(|t| {
+                            let name = as_str(t.get("name"));
+                            let mut obj = t.clone();
+                            if let Some(m) = obj.as_object_mut() {
+                                m.insert(
+                                    "is_followed".into(),
+                                    Value::Bool(followed_set.contains(&name.to_lowercase())),
+                                );
+                            }
+                            obj
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
             Json(json!({
                 "gallery": detail,
+                "creators": creators,
                 "is_favorited": fav.is_some(),
-                "favorite_info": fav,
-                "followed_tags": followed_names,
-                "followed_names": followed_names,
-                "followed_tag_ids": followed_ids
+                "favorite_info": fav
             }))
             .into_response()
         }
-        Err(e) => json_err(StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), e.message),
+        Err(e) => json_err(
+            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            e.message,
+        ),
     }
 }
 
@@ -608,6 +699,7 @@ pub fn run() {
                 .route("/api/favorites/import-stop", post(api_fav_import_stop))
                 .route("/api/favorites/import-account", post(api_fav_import_start))
                 .route("/api/favorites/{id}", delete(api_fav_del))
+                .route("/api/galleries/{id}/download-cbz", get(api_gallery_download).post(api_gallery_download))
                 .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
                 .layer(CorsLayer::permissive())
                 .with_state(state);
