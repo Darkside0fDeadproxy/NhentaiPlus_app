@@ -445,7 +445,8 @@ async fn api_fav_import_start(State(st): State<AppState>, body: Option<Json<Impo
                         }
                     }
                     page += 1;
-                    let _ = db.set_meta("fav_import_next_page", if page <= num_pages { &page.to_string() } else { "1" });
+                    let next_p = if page <= num_pages { page.to_string() } else { "1".to_string() };
+                    let _ = db.set_meta("fav_import_next_page", &next_p);
                     if page <= num_pages && !job.lock().unwrap().cancel_requested { tokio::time::sleep(Duration::from_millis(1800)).await; }
                 }
                 Err(e) if e.status == 429 => {
