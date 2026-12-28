@@ -271,8 +271,12 @@ pub fn normalize_detail(raw: &Value, db: &Db, cdn: &CdnConfig) -> Value {
             let alt_urls: Vec<String> = (0..cdn.image_servers.len().max(1))
                 .map(|off| build_asset_url(&cdn.image_servers, &p_path, &media_id, off))
                 .collect();
+            let page_num = {
+                let n = as_i64(pg.get("number"));
+                if n > 0 { n } else { (idx + 1) as i64 }
+            };
             json!({
-                "number": { let n = as_i64(pg.get("number")); if n > 0 { n } else { (idx + 1) as i64 } },
+                "number": page_num,
                 "url": alt_urls.first().cloned().unwrap_or_default(),
                 "alt_urls": alt_urls,
                 "thumb_url": build_asset_url(&cdn.thumb_servers, &t_path, &media_id, 0),
