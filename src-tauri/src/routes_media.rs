@@ -159,7 +159,6 @@ pub async fn api_proxy(
             }
             return StatusCode::BAD_GATEWAY.into_response();
         }
-    }
 
     let mut b = Response::builder().status(status);
     if !ct.is_empty() { b = b.header(header::CONTENT_TYPE, ct); }
