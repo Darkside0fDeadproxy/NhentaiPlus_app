@@ -379,14 +379,30 @@ pub async fn sync_followed_tag(
     client: &reqwest::Client,
     db: &Db,
     cdn_cache: &CdnCache,
-    tag_id: i64,
+    tag_name: &str,
     tag_type: &str,
-    name: &str,
-    slug: &str,
+    tag_id: i64,
     initial: bool,
 ) -> Result<i64, NhError> {
     let cdn = get_cdn_config(client, db, cdn_cache).await;
-    let data = nh_fetch(client, db, reqwest::Method::GET, &format!("/api/v2/galleries/tagged?tag_id={tag_id}&page=1"), None).await?;
+    let mut resolved_id = tag_id;
+    let mut resolved_type = if tag_type.trim().is_empty() { "artist".to_string() } else { tag_type.to_string() };
+
+    if resolved_id <= 0 {
+        if let Some(found) = resolve_tag_by_name(client, db, tag_name, &resolved_type).await {
+            resolved_id = found.id;
+            resolved_type = found.tag_type;
+        }
+    }
+
+    let endpoint = if resolved_id > 0 {
+        format!("/api/v2/galleries/tagged?tag_id={resolved_id}&page=1")
+    } else {
+        let q = format!("{resolved_type}:\"{tag_name}\"");
+        format!("/api/v2/search?query={}&sort=date&page=1", urlencoding_seg(&q))
+    };
+
+    let data = nh_fetch(client, db, reqwest::Method::GET, &endpoint, None).await?;
     let raw_list = data.get("result").or_else(|| data.get("galleries")).and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let list: Vec<Value> = raw_list.iter().map(|i| normalize_list_item(i, &cdn)).collect();
     let ids: Vec<i64> = list.iter().map(|i| as_i64(i.get("id"))).collect();
@@ -396,7 +412,7 @@ pub async fn sync_followed_tag(
         thumb_url: as_str(i.get("thumb_url")),
     }).collect();
     let pj = serde_json::to_string(&previews).unwrap_or_else(|_| "[]".into());
-    db.upsert_followed_sync(tag_id, tag_type, name, slug, latest_id, &ids, &pj, initial)
+    db.upsert_followed_sync(tag_name, resolved_id, &resolved_type, latest_id, &ids, &pj, initial)
         .map_err(NhError::msg)
 }
 
@@ -409,8 +425,8 @@ pub async fn run_following_check(
     let total = list.len();
     let mut updates = Vec::new();
     for a in list {
-        if let Ok(newly) = sync_followed_tag(client, db, cdn_cache, a.tag_id, &a.tag_type, &a.name, &a.slug, false).await {
-            if newly > 0 { updates.push((a.name, newly)); }
+        if let Ok(newly) = sync_followed_tag(client, db, cdn_cache, &a.tag_name, &a.tag_type, a.tag_id, false).await {
+            if newly > 0 { updates.push((a.tag_name, newly)); }
         }
         tokio::time::sleep(Duration::from_millis(1100)).await;
     }
