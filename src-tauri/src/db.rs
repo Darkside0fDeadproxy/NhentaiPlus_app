@@ -124,7 +124,8 @@ fn table_has_col(conn: &Connection, table: &str, col: &str) -> bool {
     let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
         return false;
     };
-    rows.flatten().any(|c| c == col)
+    let found = rows.flatten().any(|c| c == col);
+    found
 }
 
 impl Db {
@@ -670,20 +671,22 @@ impl Db {
                         collection_name, note, upload_date, favorited_at
                  FROM favorites",
             ).map_err(|e| e.to_string())?;
-            stmt.query_map([], Self::map_fav).map_err(|e| e.to_string())?.flatten().collect()
+            let rows = stmt.query_map([], Self::map_fav).map_err(|e| e.to_string())?.flatten().collect();
+            rows
         } else {
             Vec::new()
         };
 
         let tag_cache = if table_has_col(&conn, "tag_cache", "id") {
             let mut stmt = conn.prepare("SELECT id, type, name, slug, count FROM tag_cache").map_err(|e| e.to_string())?;
-            stmt.query_map([], |r| Ok(TagRow {
+            let rows = stmt.query_map([], |r| Ok(TagRow {
                 id: r.get(0)?,
                 tag_type: r.get(1)?,
                 name: r.get(2)?,
                 slug: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
                 count: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
-            })).map_err(|e| e.to_string())?.flatten().collect()
+            })).map_err(|e| e.to_string())?.flatten().collect();
+            rows
         } else {
             Vec::new()
         };
