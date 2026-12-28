@@ -126,9 +126,11 @@ pub async fn api_proxy(
     let ct = upstream.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
     let is_static = ["image/jpeg", "image/jpg", "image/png", "image/webp", "image/avif"].iter().any(|t| ct.contains(t));
 
-    if wants_resize && is_static {
-        let pct = scale.unwrap_or(100.0);
-        if let Ok(bytes) = upstream.bytes().await {
+        if wants_resize && is_static {
+            let pct = scale.unwrap_or(100.0);
+            let Ok(bytes) = upstream.bytes().await else {
+                return StatusCode::BAD_GATEWAY.into_response();
+            };
             let raw = bytes.to_vec();
             let ctc = ct.clone();
             if let Ok(Some((buf, out_ct))) = tokio::task::spawn_blocking(move || {
@@ -155,6 +157,7 @@ pub async fn api_proxy(
                     .body(Body::from(buf))
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
+            return StatusCode::BAD_GATEWAY.into_response();
         }
     }
 
