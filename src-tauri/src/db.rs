@@ -1,4 +1,4 @@
-use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, types::Value, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -32,12 +32,12 @@ pub struct PreviewItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FollowedRow {
+    #[serde(alias = "name")]
+    pub tag_name: String,
+    #[serde(default)]
     pub tag_id: i64,
     #[serde(default = "def_artist")]
     pub tag_type: String,
-    pub name: String,
-    #[serde(default)]
-    pub slug: String,
     #[serde(default)]
     pub last_seen_id: i64,
     #[serde(default)]
@@ -117,16 +117,25 @@ pub struct Db {
     conn: Mutex<Connection>,
 }
 
+fn table_has_col(conn: &Connection, table: &str, col: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return false;
+    };
+    rows.flatten().any(|c| c == col)
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(|e| e.to_string())?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS followed_artists (
-               tag_id INTEGER PRIMARY KEY,
+               tag_name TEXT PRIMARY KEY,
+               tag_id INTEGER DEFAULT 0,
                tag_type TEXT DEFAULT 'artist',
-               name TEXT NOT NULL,
-               slug TEXT,
                last_seen_id INTEGER DEFAULT 0,
                latest_id INTEGER DEFAULT 0,
                new_count INTEGER DEFAULT 0,
@@ -136,10 +145,10 @@ impl Db {
              );
              CREATE TABLE IF NOT EXISTS favorites (
                gallery_id INTEGER PRIMARY KEY,
-               media_id TEXT,
-               title TEXT,
+               media_id TEXT DEFAULT '',
+               title TEXT DEFAULT '',
                japanese_title TEXT DEFAULT '',
-               thumb_url TEXT,
+               thumb_url TEXT DEFAULT '',
                num_pages INTEGER DEFAULT 0,
                artist_tags TEXT DEFAULT '',
                group_tags TEXT DEFAULT '',
@@ -156,7 +165,7 @@ impl Db {
                id INTEGER PRIMARY KEY,
                type TEXT NOT NULL,
                name TEXT NOT NULL,
-               slug TEXT,
+               slug TEXT DEFAULT '',
                count INTEGER DEFAULT 0,
                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
              );
@@ -167,10 +176,35 @@ impl Db {
              );
              CREATE TABLE IF NOT EXISTS app_meta (
                key TEXT PRIMARY KEY,
-               value TEXT
+               value TEXT DEFAULT ''
              );",
         )
         .map_err(|e| e.to_string())?;
+
+        // Auto-migrate if an older APK created followed_artists with `name` instead of `tag_name`
+        if !table_has_col(&conn, "followed_artists", "tag_name") && table_has_col(&conn, "followed_artists", "name") {
+            conn.execute_batch(
+                "ALTER TABLE followed_artists RENAME TO followed_artists_old;
+                 CREATE TABLE followed_artists (
+                   tag_name TEXT PRIMARY KEY,
+                   tag_id INTEGER DEFAULT 0,
+                   tag_type TEXT DEFAULT 'artist',
+                   last_seen_id INTEGER DEFAULT 0,
+                   latest_id INTEGER DEFAULT 0,
+                   new_count INTEGER DEFAULT 0,
+                   previews_json TEXT DEFAULT '[]',
+                   followed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                   last_checked_at DATETIME
+                 );
+                 INSERT OR IGNORE INTO followed_artists
+                   (tag_name, tag_id, tag_type, last_seen_id, latest_id, new_count, previews_json, followed_at, last_checked_at)
+                 SELECT name, tag_id, tag_type, last_seen_id, latest_id, new_count, previews_json, followed_at, last_checked_at
+                 FROM followed_artists_old;
+                 DROP TABLE followed_artists_old;",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -496,28 +530,30 @@ impl Db {
 
     pub fn list_followed(&self) -> Result<(Vec<FollowedRow>, i64), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT tag_id, tag_type, name, slug, last_seen_id, latest_id, new_count,
-                        previews_json, followed_at, last_checked_at
-                 FROM followed_artists ORDER BY new_count DESC, latest_id DESC",
-            )
-            .map_err(|e| e.to_string())?;
+        Self::read_followed_from_conn(&conn, "tag_name")
+    }
+
+    fn read_followed_from_conn(conn: &Connection, name_col: &str) -> Result<(Vec<FollowedRow>, i64), String> {
+        let sql = format!(
+            "SELECT {name_col}, tag_id, tag_type, last_seen_id, latest_id, new_count,
+                    previews_json, followed_at, last_checked_at
+             FROM followed_artists ORDER BY new_count DESC, latest_id DESC"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let list: Vec<FollowedRow> = stmt
             .query_map([], |r| {
-                let pj = r.get::<_, Option<String>>(7)?.unwrap_or_else(|| "[]".into());
+                let pj = r.get::<_, Option<String>>(6)?.unwrap_or_else(|| "[]".into());
                 let previews: Vec<PreviewItem> = serde_json::from_str(&pj).unwrap_or_default();
                 Ok(FollowedRow {
-                    tag_id: r.get(0)?,
-                    tag_type: r.get::<_, Option<String>>(1)?.unwrap_or_else(def_artist),
-                    name: r.get(2)?,
-                    slug: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                    last_seen_id: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                    latest_id: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
-                    new_count: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                    tag_name: r.get(0)?,
+                    tag_id: r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                    tag_type: r.get::<_, Option<String>>(2)?.unwrap_or_else(def_artist),
+                    last_seen_id: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                    latest_id: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                    new_count: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
                     previews_json: pj,
-                    followed_at: r.get(8)?,
-                    last_checked_at: r.get(9)?,
+                    followed_at: r.get(7)?,
+                    last_checked_at: r.get(8)?,
                     previews,
                 })
             })
@@ -530,57 +566,69 @@ impl Db {
 
     pub fn upsert_followed_sync(
         &self,
+        tag_name: &str,
         tag_id: i64,
         tag_type: &str,
-        name: &str,
-        slug: &str,
         latest_id: i64,
         ids: &[i64],
         previews_json: &str,
         initial: bool,
     ) -> Result<i64, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let existing: Option<(i64, i64)> = conn
+        let existing: Option<(i64, i64, i64)> = conn
             .query_row(
-                "SELECT last_seen_id, latest_id FROM followed_artists WHERE tag_id = ?1",
-                params![tag_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT last_seen_id, latest_id, tag_id FROM followed_artists WHERE tag_name = ?1",
+                params![tag_name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(|e| e.to_string())?;
 
         if existing.is_none() || initial {
             conn.execute(
-                "INSERT INTO followed_artists (tag_id, tag_type, name, slug, last_seen_id, latest_id, new_count, previews_json, last_checked_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,0,?7,CURRENT_TIMESTAMP)
-                 ON CONFLICT(tag_id) DO UPDATE SET
-                   latest_id = excluded.latest_id, previews_json = excluded.previews_json, last_checked_at = CURRENT_TIMESTAMP",
-                params![tag_id, tag_type, name, slug, latest_id, latest_id, previews_json],
+                "INSERT INTO followed_artists (tag_name, tag_id, tag_type, last_seen_id, latest_id, new_count, previews_json, last_checked_at)
+                 VALUES (?1,?2,?3,?4,?5,0,?6,CURRENT_TIMESTAMP)
+                 ON CONFLICT(tag_name) DO UPDATE SET
+                   tag_id = CASE WHEN excluded.tag_id > 0 THEN excluded.tag_id ELSE followed_artists.tag_id END,
+                   tag_type = excluded.tag_type,
+                   latest_id = excluded.latest_id,
+                   previews_json = excluded.previews_json,
+                   last_checked_at = CURRENT_TIMESTAMP",
+                params![tag_name, tag_id, tag_type, latest_id, latest_id, previews_json],
             )
             .map_err(|e| e.to_string())?;
             Ok(0)
         } else {
-            let (last_seen, prev_latest) = existing.unwrap();
+            let (last_seen, prev_latest, old_tid) = existing.unwrap();
             let unread = ids.iter().filter(|&&id| id > last_seen).count() as i64;
             let newly = ids.iter().filter(|&&id| id > prev_latest).count() as i64;
+            let final_tid = if tag_id > 0 { tag_id } else { old_tid };
             conn.execute(
-                "UPDATE followed_artists SET latest_id = ?1, new_count = ?2, previews_json = ?3, last_checked_at = CURRENT_TIMESTAMP WHERE tag_id = ?4",
-                params![latest_id.max(prev_latest), unread, previews_json, tag_id],
+                "UPDATE followed_artists SET tag_id = ?1, latest_id = ?2, new_count = ?3, previews_json = ?4, last_checked_at = CURRENT_TIMESTAMP WHERE tag_name = ?5",
+                params![final_tid, latest_id.max(prev_latest), unread, previews_json, tag_name],
             )
             .map_err(|e| e.to_string())?;
             Ok(newly)
         }
     }
 
-    pub fn unfollow(&self, tag_id: i64) -> Result<(), String> {
+    pub fn unfollow_by_key(&self, key: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM followed_artists WHERE tag_id = ?1", params![tag_id]).map_err(|e| e.to_string())?;
+        if let Ok(id) = key.trim().parse::<i64>() {
+            conn.execute("DELETE FROM followed_artists WHERE tag_id = ?1", params![id]).map_err(|e| e.to_string())?;
+        } else {
+            conn.execute("DELETE FROM followed_artists WHERE LOWER(tag_name) = LOWER(?1)", params![key.trim()]).map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 
-    pub fn mark_seen(&self, tag_id: i64) -> Result<(), String> {
+    pub fn mark_seen_by_key(&self, key: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute("UPDATE followed_artists SET last_seen_id = latest_id, new_count = 0 WHERE tag_id = ?1", params![tag_id]).map_err(|e| e.to_string())?;
+        if let Ok(id) = key.trim().parse::<i64>() {
+            conn.execute("UPDATE followed_artists SET last_seen_id = latest_id, new_count = 0 WHERE tag_id = ?1", params![id]).map_err(|e| e.to_string())?;
+        } else {
+            conn.execute("UPDATE followed_artists SET last_seen_id = latest_id, new_count = 0 WHERE LOWER(tag_name) = LOWER(?1)", params![key.trim()]).map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 
@@ -604,7 +652,43 @@ impl Db {
     }
 
     pub fn read_sqlite_as_bundle(path: &Path) -> Result<BackupBundle, String> {
-        Self::open(path)?.export_backup()
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| e.to_string())?;
+
+        let followed_artists = if table_has_col(&conn, "followed_artists", "tag_name") {
+            Self::read_followed_from_conn(&conn, "tag_name")?.0
+        } else if table_has_col(&conn, "followed_artists", "name") {
+            Self::read_followed_from_conn(&conn, "name")?.0
+        } else {
+            Vec::new()
+        };
+
+        let favorites = if table_has_col(&conn, "favorites", "gallery_id") {
+            let mut stmt = conn.prepare(
+                "SELECT gallery_id, media_id, title, japanese_title, thumb_url, num_pages,
+                        artist_tags, group_tags, parody_tags, character_tags, language_tags, all_tags,
+                        collection_name, note, upload_date, favorited_at
+                 FROM favorites",
+            ).map_err(|e| e.to_string())?;
+            stmt.query_map([], Self::map_fav).map_err(|e| e.to_string())?.flatten().collect()
+        } else {
+            Vec::new()
+        };
+
+        let tag_cache = if table_has_col(&conn, "tag_cache", "id") {
+            let mut stmt = conn.prepare("SELECT id, type, name, slug, count FROM tag_cache").map_err(|e| e.to_string())?;
+            stmt.query_map([], |r| Ok(TagRow {
+                id: r.get(0)?,
+                tag_type: r.get(1)?,
+                name: r.get(2)?,
+                slug: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                count: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+            })).map_err(|e| e.to_string())?.flatten().collect()
+        } else {
+            Vec::new()
+        };
+
+        Ok(BackupBundle { version: 1, followed_artists, favorites, tag_cache })
     }
 
     pub fn merge_backup(&self, bundle: BackupBundle) -> Result<(usize, usize), String> {
@@ -613,22 +697,41 @@ impl Db {
         let (mut new_a, mut new_f) = (0usize, 0usize);
 
         for a in bundle.followed_artists {
-            let ex: Option<(i64, i64, i64)> = tx
-                .query_row("SELECT last_seen_id, latest_id, new_count FROM followed_artists WHERE tag_id = ?1", params![a.tag_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            if a.tag_name.trim().is_empty() { continue; }
+            let ex: Option<(i64, i64, i64, i64)> = tx
+                .query_row(
+                    "SELECT last_seen_id, latest_id, new_count, tag_id FROM followed_artists WHERE tag_name = ?1",
+                    params![a.tag_name],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
                 .optional().map_err(|e| e.to_string())?;
-            let pj = if a.previews_json.trim().is_empty() { serde_json::to_string(&a.previews).unwrap_or_else(|_| "[]".into()) } else { a.previews_json };
-            if let Some((os, ol, on)) = ex {
+            let pj = if a.previews_json.trim().is_empty() {
+                serde_json::to_string(&a.previews).unwrap_or_else(|_| "[]".into())
+            } else {
+                a.previews_json
+            };
+            if let Some((os, ol, on, otid)) = ex {
                 let ms = os.max(a.last_seen_id);
                 let ml = ol.max(a.latest_id);
                 let mn = if ms >= ml { 0 } else { on.max(a.new_count) };
+                let mtid = if otid > 0 { otid } else { a.tag_id };
                 if a.latest_id > ol {
-                    tx.execute("UPDATE followed_artists SET last_seen_id=?1, latest_id=?2, new_count=?3, previews_json=?4 WHERE tag_id=?5", params![ms, ml, mn, pj, a.tag_id]).map_err(|e| e.to_string())?;
+                    tx.execute(
+                        "UPDATE followed_artists SET tag_id=?1, last_seen_id=?2, latest_id=?3, new_count=?4, previews_json=?5 WHERE tag_name=?6",
+                        params![mtid, ms, ml, mn, pj, a.tag_name],
+                    ).map_err(|e| e.to_string())?;
                 } else {
-                    tx.execute("UPDATE followed_artists SET last_seen_id=?1, new_count=?2 WHERE tag_id=?3", params![ms, mn, a.tag_id]).map_err(|e| e.to_string())?;
+                    tx.execute(
+                        "UPDATE followed_artists SET tag_id=?1, last_seen_id=?2, new_count=?3 WHERE tag_name=?4",
+                        params![mtid, ms, mn, a.tag_name],
+                    ).map_err(|e| e.to_string())?;
                 }
             } else {
-                tx.execute("INSERT INTO followed_artists (tag_id, tag_type, name, slug, last_seen_id, latest_id, new_count, previews_json, followed_at, last_checked_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,COALESCE(?9,CURRENT_TIMESTAMP),?10)",
-                    params![a.tag_id, a.tag_type, a.name, a.slug, a.last_seen_id, a.latest_id, a.new_count, pj, a.followed_at, a.last_checked_at]).map_err(|e| e.to_string())?;
+                tx.execute(
+                    "INSERT INTO followed_artists (tag_name, tag_id, tag_type, last_seen_id, latest_id, new_count, previews_json, followed_at, last_checked_at)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,COALESCE(?8,CURRENT_TIMESTAMP),?9)",
+                    params![a.tag_name, a.tag_id, a.tag_type, a.last_seen_id, a.latest_id, a.new_count, pj, a.followed_at, a.last_checked_at],
+                ).map_err(|e| e.to_string())?;
                 new_a += 1;
             }
         }
@@ -648,8 +751,11 @@ impl Db {
         }
 
         for t in bundle.tag_cache {
-            tx.execute("INSERT INTO tag_cache (id, type, name, slug, count, updated_at) VALUES (?1,?2,?3,?4,?5,CURRENT_TIMESTAMP) ON CONFLICT(id) DO UPDATE SET count=MAX(tag_cache.count,excluded.count)",
-                params![t.id, t.tag_type, t.name, t.slug, t.count]).map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO tag_cache (id, type, name, slug, count, updated_at) VALUES (?1,?2,?3,?4,?5,CURRENT_TIMESTAMP)
+                 ON CONFLICT(id) DO UPDATE SET count=MAX(tag_cache.count,excluded.count)",
+                params![t.id, t.tag_type, t.name, t.slug, t.count],
+            ).map_err(|e| e.to_string())?;
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok((new_a, new_f))
