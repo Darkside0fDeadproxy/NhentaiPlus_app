@@ -1,0 +1,71 @@
+name: Build nHentaiPlus Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+    paths-ignore:
+      - 'README.md'
+      - '.gitignore'
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;27.2.12479018"
+
+      - name: Setup Rust & Target Android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Tauri CLI v2
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Init & Build Tauri Android APK
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: |
+          cargo tauri android init --ci
+          cargo tauri icon icon.svg
+          mkdir -p src-tauri/gen/android/app/src/main/java/com/nhentaiplus/app
+          cp android/MediaSaver.java src-tauri/gen/android/app/src/main/java/com/nhentaiplus/app/MediaSaver.java
+          printf '\n-keep class com.nhentaiplus.app.MediaSaver { *; }\n' >> src-tauri/gen/android/app/proguard-rules.pro
+          sed -i 's/isMinifyEnabled = true/isMinifyEnabled = false/g' src-tauri/gen/android/app/build.gradle.kts
+          sed -i 's/isShrinkResources = true/isShrinkResources = false/g' src-tauri/gen/android/app/build.gradle.kts
+          sed -i 's|usesCleartextTraffic="${usesCleartextTraffic}"|usesCleartextTraffic="true"|g' src-tauri/gen/android/app/src/main/AndroidManifest.xml
+          cargo tauri android build --apk --target aarch64 --ci
+
+      - name: Sign Release APK
+        run: |
+          keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=nHentaiPlus,O=nHentaiPlus,C=ID"
+          RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          mkdir -p /tmp/dexcheck && unzip -o -q "$RAW_APK" "classes*.dex" -d /tmp/dexcheck
+          "$ANDROID_HOME/build-tools/34.0.0/dexdump" /tmp/dexcheck/*.dex | grep -E "MediaSaver|saveFileToDownloads" || echo "WARNING: MediaSaver not found in DEX"
+          rm -rf /tmp/dexcheck
+          "$ANDROID_HOME/build-tools/34.0.0/zipalign" -p -f 4 "$RAW_APK" aligned.apk
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" sign --ks debug.keystore --ks-pass pass:android --ks-key-alias androiddebugkey --key-pass pass:android --out nhentai-plus.apk aligned.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: nhentai-plus-android-apk
+          path: nhentai-plus.apk
