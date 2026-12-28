@@ -194,15 +194,20 @@ async fn api_tags_search(State(st): State<AppState>, Query(q): Query<HashMap<Str
 
 async fn api_gallery_detail(State(st): State<AppState>, AxumPath(id): AxumPath<i64>) -> Response {
     match nhentai::get_gallery_detail(&st.client, &st.db, &st.cdn, id, true).await {
-        Ok(mut detail) => {
+        Ok(detail) => {
             let fav = st.db.get_favorite(id);
-            let followed_ids: Vec<i64> = st.db.list_followed().map(|(l, _)| l.into_iter().map(|a| a.tag_id).collect()).unwrap_or_default();
-            if let Some(m) = detail.as_object_mut() {
-                m.insert("is_favorited".into(), Value::Bool(fav.is_some()));
-                m.insert("favorite_info".into(), json!(fav));
-                m.insert("followed_tag_ids".into(), json!(followed_ids));
-            }
-            Json(detail).into_response()
+            let list = st.db.list_followed().map(|(l, _)| l).unwrap_or_default();
+            let followed_ids: Vec<i64> = list.iter().map(|a| a.tag_id).collect();
+            let followed_names: Vec<String> = list.iter().map(|a| a.tag_name.to_lowercase()).collect();
+            Json(json!({
+                "gallery": detail,
+                "is_favorited": fav.is_some(),
+                "favorite_info": fav,
+                "followed_tags": followed_names,
+                "followed_names": followed_names,
+                "followed_tag_ids": followed_ids
+            }))
+            .into_response()
         }
         Err(e) => json_err(StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), e.message),
     }
