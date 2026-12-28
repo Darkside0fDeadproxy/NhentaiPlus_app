@@ -49,8 +49,11 @@ fn list_cbz_entries(path: &Path) -> Result<Vec<(usize, String)>, String> {
     let mut entries = Vec::new();
     for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index(i) {
-            if !entry.is_dir() && is_image_name(entry.name()) {
-                entries.push((i, entry.name().to_string()));
+            if let Ok(name_cow) = entry.name() {
+                let name = name_cow.as_ref();
+                if !entry.is_dir() && is_image_name(name) {
+                    entries.push((i, name.to_string()));
+                }
             }
         }
     }
