@@ -1,0 +1,8 @@
+.env
+*.db
+*.db-shm
+*.db-wal
+Download/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/icons/
