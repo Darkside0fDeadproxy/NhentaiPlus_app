@@ -245,43 +245,36 @@ async fn api_following_list(State(st): State<AppState>) -> Response {
 struct FollowBody {
     tag_id: Option<i64>,
     tag_type: Option<String>,
+    #[serde(alias = "tag_name")]
     name: Option<String>,
-    slug: Option<String>,
 }
 
 async fn api_following_add(State(st): State<AppState>, Json(b): Json<FollowBody>) -> Response {
-    let (mut id, mut ty, mut name, mut slug) = (
-        b.tag_id.unwrap_or(0),
-        b.tag_type.unwrap_or_else(|| "artist".into()),
-        b.name.unwrap_or_default().trim().to_string(),
-        b.slug.unwrap_or_default(),
-    );
-    if id <= 0 {
-        let Some(found) = nhentai::resolve_tag_by_name(&st.client, &st.db, &name, &ty).await else {
-            return json_err(StatusCode::NOT_FOUND, format!("Tag '{name}' not found"));
-        };
-        id = found.id; ty = found.tag_type; name = found.name; slug = found.slug;
+    let id = b.tag_id.unwrap_or(0);
+    let ty = b.tag_type.unwrap_or_else(|| "artist".into());
+    let name = b.name.unwrap_or_default().trim().to_string();
+    if name.is_empty() && id <= 0 {
+        return json_err(StatusCode::BAD_REQUEST, "tag_name or tag_id is required");
     }
-    match nhentai::sync_followed_tag(&st.client, &st.db, &st.cdn, id, &ty, &name, &slug, true).await {
-        Ok(_) => Json(json!({ "ok": true, "tag_id": id, "name": name })).into_response(),
+    match nhentai::sync_followed_tag(&st.client, &st.db, &st.cdn, &name, &ty, id, true).await {
+        Ok(_) => Json(json!({ "ok": true, "tag_id": id, "tag_name": name })).into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.message),
     }
 }
 
-async fn api_following_del(State(st): State<AppState>, AxumPath(id): AxumPath<i64>) -> Response {
-    match st.db.unfollow(id) {
+async fn api_following_del(State(st): State<AppState>, AxumPath(key): AxumPath<String>) -> Response {
+    match st.db.unfollow_by_key(&key) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
-async fn api_following_seen(State(st): State<AppState>, AxumPath(id): AxumPath<i64>) -> Response {
-    match st.db.mark_seen(id) {
+async fn api_following_seen(State(st): State<AppState>, AxumPath(key): AxumPath<String>) -> Response {
+    match st.db.mark_seen_by_key(&key) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
-
 async fn api_following_check(State(st): State<AppState>) -> Json<Value> {
     let (checked, updates) = nhentai::run_following_check(&st.client, &st.db, &st.cdn).await;
     notify_updates(&st.app_handle, &updates);
